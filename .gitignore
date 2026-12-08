@@ -1,0 +1,5 @@
+/.venv/
+/.esphome/
+secrets.yaml
+# Your own device config(s): copy example.yaml to e.g. my-panel.local.yaml
+*.local.yaml

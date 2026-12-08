@@ -1,0 +1,699 @@
+# HA Display: a Home Assistant dashboard for the LilyGO TTGO TM (ESP32 + 2.4" 320x240 screen).
+#
+# This is an ESPHome *package*: include it from your own config (see example.yaml), which
+# adds Wi-Fi, the API key and OTA, and overrides the substitutions below.
+#
+# Pages: 0 rooms (three cards with 24 h sparklines, an air-quality + power strip),
+# 1 temperature (24 h chart of the three rooms), 2 energy (power now, kWh today, 24 h power,
+# kWh for the last 7 days). The pages rotate by themselves; a short press steps back (upper
+# button) or forward (lower); holding either for 1.5 s pins the current page.
+#
+# History comes from Home Assistant's recorder statistics (recorder.get_statistics), fetched
+# when HA connects and every 10 min. In HA, the device must be allowed to perform Home
+# Assistant actions (ESPHome integration > device > Configure).
+
+substitutions:
+  name: ha-panel
+  friendly_name: HA Panel
+
+  # ---- Home Assistant entities (they need a state_class, so the recorder keeps statistics)
+  room1_temp: sensor.living_room_temperature
+  room1_hum: sensor.living_room_humidity
+  room2_temp: sensor.bedroom_temperature
+  room2_hum: sensor.bedroom_humidity
+  room3_temp: sensor.outdoor_temperature
+  room3_hum: sensor.outdoor_humidity
+  pm25: sensor.living_room_pm25
+  voc: sensor.living_room_voc_index
+  power: sensor.plug_power          # W
+  energy: sensor.plug_energy        # kWh, total_increasing
+
+  # ---- Labels and icons (Material Design Icons codepoints)
+  room1_name: Living
+  room1_icon: "\U000F04B9"          # sofa
+  room2_name: Bedroom
+  room2_icon: "\U000F02E3"          # bed
+  room3_name: Outside
+  room3_icon: "\U000F0531"          # tree
+  power_name: Power
+  btn_up_name: Button up
+  btn_down_name: Button down
+
+  # ---- Language
+  day_names: '"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"'
+  month_names: '"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"'
+  decimal_separator: "."
+  txt_loading: loading
+  txt_now: now
+  txt_today: today
+  txt_max: max
+  txt_offline: no HA
+  txt_pm25: PM2.5
+  txt_voc: VOC
+
+  # ---- Colours (hex, no #)
+  room1_color: FFA726
+  room2_color: B388FF
+  room3_color: 4FC3F7
+  energy_color: FFCA28
+
+  # ---- How long each page stays before the rotation moves on (ms)
+  dwell_first: "20000"
+  dwell_other: "10000"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  variant: esp32
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+captive_portal:
+
+api:
+  on_client_connected:
+    - delay: 5s
+    - script.execute: fetch_history
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+globals:
+  - id: page
+    type: int
+    restore_value: true
+    initial_value: "0"
+  # Pinned: no rotation, the page stays. Kept across reboots.
+  - id: pinned
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  # When the current page was shown (for the rotation)
+  - id: page_since
+    type: uint32_t
+    initial_value: "0"
+  # Set when a hold has toggled the pin, so its release does not also step the page
+  - id: hold_fired
+    type: bool
+    initial_value: "false"
+  # 24 h history, one point per 15 min (oldest first)
+  - id: h_room1
+    type: std::vector<float>
+  - id: h_room2
+    type: std::vector<float>
+  - id: h_room3
+    type: std::vector<float>
+  - id: h_power
+    type: std::vector<float>
+  # kWh per day for the last 7 days, today last (partial)
+  - id: e_days
+    type: std::vector<float>
+
+script:
+  - id: step_page
+    parameters:
+      delta: int
+    then:
+      - lambda: |-
+          id(page) = (id(page) + delta + 3) % 3;
+          id(page_since) = millis();
+      - component.update: screen
+
+  # Started on every press: if the button is still down after 1.5 s, toggle the pin
+  - id: hold_watch
+    mode: restart
+    parameters:
+      upper: bool
+    then:
+      - delay: 1500ms
+      - lambda: |-
+          bool held = upper ? id(btn_up).state : id(btn_down).state;
+          if (held) {
+            id(pinned) = !id(pinned);
+            id(hold_fired) = true;
+            id(page_since) = millis();
+            ESP_LOGI("panel", "Page %d %s", id(page), id(pinned) ? "pinned" : "unpinned");
+          }
+      - component.update: screen
+
+  - id: fetch_history
+    mode: single
+    then:
+      - homeassistant.action:
+          action: recorder.get_statistics
+          data:
+            period: 5minute
+          data_template:
+            statistic_ids: "{{ ['${room1_temp}', '${room2_temp}', '${room3_temp}', '${power}'] }}"
+            start_time: "{{ (now() - timedelta(hours=24)).isoformat() }}"
+            types: "{{ ['mean'] }}"
+          capture_response: true
+          # Trimmed on HA's side to {"r1": [...], ...}: every 3rd 5-minute mean = one point per 15 min
+          response_template: |-
+            {%- set s = response.statistics -%}
+            {%- set ns = namespace(o={}) -%}
+            {%- for k, e in [('r1', '${room1_temp}'), ('r2', '${room2_temp}'), ('r3', '${room3_temp}'), ('p', '${power}')] -%}
+            {%- set v = (s.get(e, []) | map(attribute='mean') | reject('none') | map('round', 1) | list)[::3] -%}
+            {%- set ns.o = dict(ns.o, **{k: v}) -%}
+            {%- endfor -%}
+            {{ ns.o | to_json }}
+          on_success:
+            - lambda: |-
+                JsonVariantConst r = response["response"];
+                JsonDocument doc;
+                if (r.is<const char *>()) {   // HA may hand the rendered template back as text
+                  deserializeJson(doc, r.as<const char *>());
+                  r = doc.as<JsonVariantConst>();
+                }
+                auto load = [&](const char *key, std::vector<float> &out) {
+                  out.clear();
+                  for (JsonVariantConst v : r[key].as<JsonArrayConst>()) out.push_back(v.as<float>());
+                };
+                load("r1", id(h_room1));
+                load("r2", id(h_room2));
+                load("r3", id(h_room3));
+                load("p", id(h_power));
+                ESP_LOGI("panel", "History: %u/%u/%u/%u points", (unsigned) id(h_room1).size(),
+                         (unsigned) id(h_room2).size(), (unsigned) id(h_room3).size(), (unsigned) id(h_power).size());
+            - component.update: screen
+          on_error:
+            - logger.log:
+                level: WARN
+                format: "History request failed: %s"
+                args: [error.c_str()]
+      - homeassistant.action:
+          action: recorder.get_statistics
+          data:
+            period: day
+          data_template:
+            statistic_ids: "{{ ['${energy}'] }}"
+            start_time: "{{ (today_at() - timedelta(days=6)).isoformat() }}"
+            types: "{{ ['change'] }}"
+          capture_response: true
+          response_template: "{{ response.statistics.get('${energy}', []) | map(attribute='change') | reject('none') | map('round', 2) | list | to_json }}"
+          on_success:
+            - lambda: |-
+                JsonVariantConst r = response["response"];
+                JsonDocument doc;
+                if (r.is<const char *>()) {
+                  deserializeJson(doc, r.as<const char *>());
+                  r = doc.as<JsonVariantConst>();
+                }
+                id(e_days).clear();
+                for (JsonVariantConst v : r.as<JsonArrayConst>()) id(e_days).push_back(v.as<float>());
+                ESP_LOGI("panel", "Energy: %u days", (unsigned) id(e_days).size());
+            - component.update: screen
+          on_error:
+            - logger.log:
+                level: WARN
+                format: "Energy request failed: %s"
+                args: [error.c_str()]
+
+interval:
+  - interval: 10min
+    then:
+      - if:
+          condition:
+            api.connected:
+          then:
+            - script.execute: fetch_history
+  # Rotation, unless pinned
+  - interval: 1s
+    then:
+      - lambda: |-
+          static const uint32_t DWELL_MS[] = {${dwell_first}, ${dwell_other}, ${dwell_other}};
+          if (!id(pinned) && millis() - id(page_since) >= DWELL_MS[id(page)]) {
+            id(page) = (id(page) + 1) % 3;
+            id(page_since) = millis();
+            id(screen).update();
+          }
+
+sensor:
+  - platform: homeassistant
+    id: room1_temp
+    entity_id: ${room1_temp}
+  - platform: homeassistant
+    id: room1_hum
+    entity_id: ${room1_hum}
+  - platform: homeassistant
+    id: room2_temp
+    entity_id: ${room2_temp}
+  - platform: homeassistant
+    id: room2_hum
+    entity_id: ${room2_hum}
+  - platform: homeassistant
+    id: room3_temp
+    entity_id: ${room3_temp}
+  - platform: homeassistant
+    id: room3_hum
+    entity_id: ${room3_hum}
+  - platform: homeassistant
+    id: pm25
+    entity_id: ${pm25}
+  - platform: homeassistant
+    id: voc
+    entity_id: ${voc}
+  - platform: homeassistant
+    id: power
+    entity_id: ${power}
+
+binary_sensor:
+  - platform: status
+    id: ha_connected
+
+  # GPIO36/39 can glitch low briefly when Wi-Fi is active (ESP32 errata): debounce.
+  # GPIO36 has only a weak pull-down: it reads released ~0.6 s after the finger lifts.
+  # A press steps the page on release (so a hold does not also step); a 1.5 s hold
+  # toggles the pin instead (hold_watch).
+  - platform: gpio
+    id: btn_up
+    name: ${btn_up_name}
+    pin:
+      number: GPIO36
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - lambda: id(hold_fired) = false;
+      - script.execute:
+          id: hold_watch
+          upper: true
+    on_release:
+      - if:
+          condition:
+            lambda: return !id(hold_fired);
+          then:
+            - script.execute:
+                id: step_page
+                delta: -1
+
+  - platform: gpio
+    id: btn_down
+    name: ${btn_down_name}
+    pin:
+      number: GPIO39
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - lambda: id(hold_fired) = false;
+      - script.execute:
+          id: hold_watch
+          upper: false
+    on_release:
+      - if:
+          condition:
+            lambda: return !id(hold_fired);
+          then:
+            - script.execute:
+                id: step_page
+                delta: 1
+
+color:
+  - id: c_room1
+    hex: ${room1_color}
+  - id: c_room2
+    hex: ${room2_color}
+  - id: c_room3
+    hex: ${room3_color}
+  - id: c_energy
+    hex: ${energy_color}
+
+font:
+  - file: "gfonts://Inter"
+    id: f_xs
+    size: 11
+    bpp: 4
+    glyphs: &text " !%&()+,-./0123456789:?°³µ·–ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØÙÚÛÜßàáâãäåçèéêëìíîïñòóôõöøùúûü"
+  - file:
+      type: gfonts
+      family: Inter
+      weight: 500
+    id: f_sm
+    size: 13
+    bpp: 4
+    glyphs: *text
+  - file:
+      type: gfonts
+      family: Inter
+      weight: 600
+    id: f_md
+    size: 17
+    bpp: 4
+    glyphs: *text
+  - file:
+      type: gfonts
+      family: Inter
+      weight: 600
+    id: f_lg
+    size: 21
+    bpp: 4
+    glyphs: *text
+  - file:
+      type: gfonts
+      family: Inter
+      weight: 700
+    id: f_xl
+    size: 30
+    bpp: 4
+    glyphs: " -.,0123456789°W"
+  - file:
+      type: web
+      url: https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf
+    id: i_sm
+    size: 16
+    bpp: 4
+    glyphs: &icons
+      - "${room1_icon}"
+      - "${room2_icon}"
+      - "${room3_icon}"
+      - "\U000F058E" # water-percent
+      - "\U000F140B" # lightning-bolt
+      - "\U000F0D43" # air-filter
+      - "\U000F0403" # pin
+  - file:
+      type: web
+      url: https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf
+    id: i_lg
+    size: 30
+    bpp: 4
+    glyphs: *icons
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+display:
+  - platform: mipi_spi
+    id: screen
+    # The panel is an ST7789; ESPHome's ILI9341 driver garbles it, and the TTGO's MISO is not
+    # wired, so send only generic commands: a software reset, then the driver adds COLMOD,
+    # MADCTL, SLPOUT and DISPON itself.
+    model: CUSTOM
+    init_sequence:
+      - [0x01]          # software reset
+      - delay 150ms
+    cs_pin: GPIO5
+    dc_pin: GPIO16
+    reset_pin: GPIO17
+    data_rate: 20MHz
+    color_order: rgb
+    dimensions:
+      width: 320
+      height: 240
+    transform:
+      swap_xy: true
+      mirror_x: true
+      mirror_y: false
+    # No PSRAM: draw in quarter-screen stripes instead of one 150 KB frame buffer
+    buffer_size: 25%
+    # 1 s so the page indicator fills smoothly (a full redraw takes ~0.2 s)
+    update_interval: 1s
+    lambda: |-
+      // ---------- palette ----------
+      const Color BG(11, 14, 19), CARD(24, 29, 38), FG(236, 239, 243), DIM(140, 150, 164), GRID(46, 54, 67);
+      const Color OK(102, 187, 106), BAD(239, 83, 80);
+      const Color C_R1 = id(c_room1), C_R2 = id(c_room2), C_R3 = id(c_room3), C_EN = id(c_energy);
+      const int W = 320, H = 240;
+      static const char *const DAYS[] = {${day_names}};
+      static const char *const MONTHS[] = {${month_names}};
+
+      // ---------- helpers ----------
+      auto mix = [](Color a, Color b, float t) {
+        return Color(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t);
+      };
+      auto rrect = [&](int x, int y, int w, int h, int r, Color c) {
+        it.filled_rectangle(x + r, y, w - 2 * r, h, c);
+        it.filled_rectangle(x, y + r, r, h - 2 * r, c);
+        it.filled_rectangle(x + w - r, y + r, r, h - 2 * r, c);
+        it.filled_circle(x + r, y + r, r, c);
+        it.filled_circle(x + w - r - 1, y + r, r, c);
+        it.filled_circle(x + r, y + h - r - 1, r, c);
+        it.filled_circle(x + w - r - 1, y + h - r - 1, r, c);
+      };
+      auto num = [](float v, int dec) {
+        char b[16];
+        snprintf(b, sizeof b, "%.*f", dec, v);
+        for (char *p = b; *p; p++) if (*p == '.') *p = "${decimal_separator}"[0];
+        return std::string(b);
+      };
+      auto txt = [&](int x, int y, font::Font *f, Color c, TextAlign a, const std::string &s, Color bg) {
+        it.print(x, y, f, c, a, s.c_str(), bg);
+      };
+      // History plus the live value as the last point
+      auto series = [](const std::vector<float> &h, float live) {
+        std::vector<float> v(h);
+        if (!std::isnan(live)) v.push_back(live);
+        return v;
+      };
+      // Centred moving average: sensors that report whole degrees would zigzag
+      auto smooth = [](const std::vector<float> &v, int half) {
+        std::vector<float> o(v.size());
+        for (int i = 0; i < (int) v.size(); i++) {
+          float sum = 0; int n = 0;
+          for (int j = std::max(0, i - half); j <= std::min((int) v.size() - 1, i + half); j++) { sum += v[j]; n++; }
+          o[i] = sum / n;
+        }
+        return o;
+      };
+      auto range = [](const std::vector<float> &v, float &lo, float &hi, float min_span) {
+        lo = 1e9f; hi = -1e9f;
+        for (float f : v) { lo = std::min(lo, f); hi = std::max(hi, f); }
+        if (hi - lo < min_span) { float c = (hi + lo) / 2; lo = c - min_span / 2; hi = c + min_span / 2; }
+      };
+      // Line chart with a fading area fill under it
+      auto chart = [&](const std::vector<float> &v, int x, int y, int w, int h, float lo, float hi,
+                       Color line, Color bg, bool fill) {
+        const int n = v.size();
+        if (n < 2 || hi <= lo) return;
+        auto py = [&](float f) { return y + h - 1 - (int) lroundf((f - lo) / (hi - lo) * (h - 1)); };
+        int x0 = x, y0 = py(v[0]);
+        for (int i = 1; i < n; i++) {
+          int x1 = x + (int) lroundf((float) i * (w - 1) / (n - 1)), y1 = py(v[i]);
+          if (fill) {
+            for (int cx = x0; cx <= x1; cx++) {
+              int cy = x1 == x0 ? y1 : y0 + (y1 - y0) * (cx - x0) / (x1 - x0);
+              for (int band = 0; band < 4; band++) {   // 4 bands, fading to the background
+                int top = std::max(cy, y + band * h / 4), bot = y + (band + 1) * h / 4;
+                if (bot > top) it.vertical_line(cx, top, bot - top, mix(bg, line, 0.34f - band * 0.08f));
+              }
+            }
+          }
+          it.line(x0, y0, x1, y1, line);
+          it.line(x0, y0 + 1, x1, y1 + 1, line);
+          x0 = x1; y0 = y1;
+        }
+      };
+      // Air quality colours, green -> purple
+      auto pm_color = [](float v) {
+        if (v <= 12) return Color(102, 187, 106);
+        if (v <= 35) return Color(255, 238, 88);
+        if (v <= 55) return Color(255, 167, 38);
+        if (v <= 150) return Color(239, 83, 80);
+        return Color(171, 71, 188);
+      };
+      auto voc_color = [](float v) {
+        if (v <= 150) return Color(102, 187, 106);
+        if (v <= 250) return Color(255, 238, 88);
+        if (v <= 400) return Color(255, 167, 38);
+        return Color(239, 83, 80);
+      };
+
+      it.fill(BG);
+
+      // ---------- header: time, date, page indicator, HA link ----------
+      auto now = id(ha_time).now();
+      if (now.is_valid()) {
+        it.strftime(8, 14, id(f_lg), FG, TextAlign::CENTER_LEFT, "%H:%M", now);
+        char d[24];
+        snprintf(d, sizeof d, "%s, %d %s", DAYS[now.day_of_week - 1], now.day_of_month, MONTHS[now.month - 1]);
+        txt(72, 15, id(f_sm), DIM, TextAlign::CENTER_LEFT, d, BG);
+      }
+      bool ha = id(ha_connected).state;
+      const int DX = ha ? 0 : 40;   // make room for the offline text
+      // Page indicator: one pill per page; the current one fills up while its time
+      // runs (rotation), or is solid when the page is pinned
+      {
+        static const uint32_t DWELL_MS[] = {${dwell_first}, ${dwell_other}, ${dwell_other}};
+        const int PW = 16, PH = 4, PG = 4, px0 = W - 22 - DX - 3 * PW - 2 * PG, py = 14 - PH / 2;
+        auto pill = [&](int x, int w, Color c) {   // 4 px tall, corners clipped
+          it.filled_rectangle(x + 1, py, w - 2, PH, c);
+          it.vertical_line(x, py + 1, PH - 2, c);
+          it.vertical_line(x + w - 1, py + 1, PH - 2, c);
+        };
+        for (int i = 0; i < 3; i++) {
+          int x = px0 + i * (PW + PG);
+          pill(x, PW, GRID);
+          if (i != id(page)) continue;
+          if (id(pinned)) {
+            pill(x, PW, C_EN);
+          } else {
+            float frac = std::min(1.0f, (float) (millis() - id(page_since)) / DWELL_MS[id(page)]);
+            pill(x, std::max(3, (int) lroundf(frac * PW)), FG);
+          }
+        }
+        if (id(pinned))
+          txt(px0 - 4, 14, id(i_sm), C_EN, TextAlign::CENTER_RIGHT, "\U000F0403", BG);
+      }
+      it.filled_circle(W - 12, 14, 4, ha ? OK : BAD);
+      if (!ha) txt(W - 20, 14, id(f_xs), BAD, TextAlign::CENTER_RIGHT, "${txt_offline}", BG);
+
+      struct Room { const char *name; const char *icon; sensor::Sensor *t, *h; const std::vector<float> *hist; Color c; };
+      const Room rooms[] = {
+        {"${room1_name}", "${room1_icon}", id(room1_temp), id(room1_hum), &id(h_room1), C_R1},
+        {"${room2_name}", "${room2_icon}", id(room2_temp), id(room2_hum), &id(h_room2), C_R2},
+        {"${room3_name}", "${room3_icon}", id(room3_temp), id(room3_hum), &id(h_room3), C_R3},
+      };
+
+      if (id(page) == 0) {
+        // ---------- page 0: rooms ----------
+        const int CW = 98, CY = 30, CH = 148;
+        for (int i = 0; i < 3; i++) {
+          const Room &r = rooms[i];
+          const int x = 6 + i * (CW + 6), cx = x + CW / 2;
+          rrect(x, CY, CW, CH, 8, CARD);
+          txt(x + 9, CY + 15, id(i_sm), r.c, TextAlign::CENTER_LEFT, r.icon, CARD);
+          txt(x + 29, CY + 15, id(f_sm), r.c, TextAlign::CENTER_LEFT, r.name, CARD);
+
+          float t = r.t->state, h = r.h->state;
+          txt(cx, CY + 47, id(f_xl), FG, TextAlign::CENTER, std::isnan(t) ? "--" : num(t, 1) + "°", CARD);
+          txt(cx - 6, CY + 74, id(i_sm), DIM, TextAlign::CENTER_RIGHT, "\U000F058E", CARD);
+          txt(cx - 4, CY + 74, id(f_sm), DIM, TextAlign::CENTER_LEFT, std::isnan(h) ? "--" : num(h, 0) + " %", CARD);
+
+          auto v = series(*r.hist, t);
+          if (v.size() >= 2) {
+            float lo, hi;
+            range(v, lo, hi, 1.0f);
+            float mn = *std::min_element(v.begin(), v.end()), mx = *std::max_element(v.begin(), v.end());
+            chart(smooth(v, 2), x + 6, CY + 90, CW - 12, 36, lo - 0.2f, hi + 0.2f, r.c, CARD, true);
+            txt(cx, CY + 137, id(f_xs), DIM, TextAlign::CENTER, num(mn, 1) + " – " + num(mx, 1) + "°", CARD);
+          } else {
+            txt(cx, CY + 110, id(f_xs), GRID, TextAlign::CENTER, "${txt_loading}", CARD);
+          }
+        }
+
+        // Bottom strip: air quality + power
+        const int SY = 184, SH = 50;
+        rrect(6, SY, W - 12, SH, 8, CARD);
+        txt(16, SY + SH / 2, id(i_lg), DIM, TextAlign::CENTER_LEFT, "\U000F0D43", CARD);
+        float pm = id(pm25).state, vo = id(voc).state;
+        txt(56, SY + 15, id(f_xs), DIM, TextAlign::CENTER_LEFT, "${txt_pm25}", CARD);
+        txt(56, SY + 34, id(f_md), std::isnan(pm) ? DIM : pm_color(pm), TextAlign::CENTER_LEFT,
+            std::isnan(pm) ? "--" : num(pm, 0) + " µg/m³", CARD);
+        txt(150, SY + 15, id(f_xs), DIM, TextAlign::CENTER_LEFT, "${txt_voc}", CARD);
+        txt(150, SY + 34, id(f_md), std::isnan(vo) ? DIM : voc_color(vo), TextAlign::CENTER_LEFT,
+            std::isnan(vo) ? "--" : num(vo, 0), CARD);
+        it.vertical_line(206, SY + 10, SH - 20, GRID);
+        float p = id(power).state;
+        txt(216, SY + SH / 2, id(i_lg), C_EN, TextAlign::CENTER_LEFT, "\U000F140B", CARD);
+        txt(250, SY + 15, id(f_xs), DIM, TextAlign::CENTER_LEFT, "${power_name}", CARD);
+        txt(250, SY + 34, id(f_md), FG, TextAlign::CENTER_LEFT, std::isnan(p) ? "--" : num(p, 0) + " W", CARD);
+
+      } else if (id(page) == 1) {
+        // ---------- page 1: 24 h temperature chart ----------
+        // Legend with current values, spread over the width whatever the names' lengths
+        {
+          std::string label[3];
+          int lw[3], total = 0;
+          for (int i = 0; i < 3; i++) {
+            float t = rooms[i].t->state;
+            label[i] = std::string(rooms[i].name) + " " + (std::isnan(t) ? "--" : num(t, 1) + "°");
+            int bx, by, bw, bh;
+            it.get_text_bounds(0, 0, label[i].c_str(), id(f_sm), TextAlign::TOP_LEFT, &bx, &by, &bw, &bh);
+            lw[i] = 13 + bw;
+            total += lw[i];
+          }
+          const int gap = std::max(6, (W - 24 - total) / 2);
+          int lx = 12;
+          for (int i = 0; i < 3; i++) {
+            it.filled_circle(lx + 4, 41, 4, rooms[i].c);
+            txt(lx + 13, 41, id(f_sm), FG, TextAlign::CENTER_LEFT, label[i], BG);
+            lx += lw[i] + gap;
+          }
+        }
+        rrect(6, 54, W - 12, H - 60, 8, CARD);
+        const int PX = 38, PY = 64, PW = W - PX - 16, PH = 140;
+        std::vector<float> all;
+        std::vector<float> v[3];
+        for (int i = 0; i < 3; i++) {
+          v[i] = smooth(series(*rooms[i].hist, rooms[i].t->state), 2);
+          all.insert(all.end(), v[i].begin(), v[i].end());
+        }
+        if (all.size() < 4) {
+          txt(W / 2, PY + PH / 2, id(f_sm), DIM, TextAlign::CENTER, "${txt_loading}", CARD);
+        } else {
+          float lo, hi;
+          range(all, lo, hi, 4.0f);
+          // Round axis steps (1/2/5/10/20°), at most 6 intervals
+          float step = 20;
+          for (float st : {1.0f, 2.0f, 5.0f, 10.0f})
+            if ((hi - lo) / st <= 5.5f) { step = st; break; }
+          lo = floorf(lo / step) * step; hi = ceilf(hi / step) * step;
+          const int steps = (int) lroundf((hi - lo) / step);
+          for (int k = 0; k <= steps; k++) {
+            int gy = PY + PH - 1 - k * (PH - 1) / steps;
+            it.horizontal_line(PX, gy, PW, GRID);
+            txt(PX - 5, gy, id(f_xs), DIM, TextAlign::CENTER_RIGHT, num(lo + step * k, 0) + "°", CARD);
+          }
+          // Hour labels: every 6 h, as clock times
+          for (int k = 0; k <= 4; k++) {
+            int gx = PX + k * (PW - 1) / 4;
+            it.vertical_line(gx, PY, PH, k == 4 ? GRID : mix(CARD, GRID, 0.5f));
+            if (now.is_valid()) {
+              char hb[16];
+              if (k == 4) snprintf(hb, sizeof hb, "%s", "${txt_now}");
+              else snprintf(hb, sizeof hb, "%02dh", (now.hour + 24 - (4 - k) * 6) % 24);
+              txt(gx, PY + PH + 12, id(f_xs), DIM, k == 0 ? TextAlign::CENTER_LEFT : k == 4 ? TextAlign::CENTER_RIGHT : TextAlign::CENTER, hb, CARD);
+            }
+          }
+          for (int i = 2; i >= 0; i--)
+            chart(v[i], PX, PY, PW, PH, lo, hi, rooms[i].c, CARD, false);
+        }
+
+      } else {
+        // ---------- page 2: energy ----------
+        float p = id(power).state;
+        rrect(6, 30, W - 12, 64, 8, CARD);
+        txt(14, 62, id(i_lg), C_EN, TextAlign::CENTER_LEFT, "\U000F140B", CARD);
+        txt(50, 55, id(f_xl), FG, TextAlign::CENTER_LEFT, std::isnan(p) ? "--" : num(p, 0) + " W", CARD);
+        txt(52, 81, id(f_xs), DIM, TextAlign::CENTER_LEFT, "${power_name}", CARD);
+        const auto &days = id(e_days);
+        txt(W - 16, 47, id(f_xs), DIM, TextAlign::CENTER_RIGHT, "${txt_today}", CARD);
+        txt(W - 16, 70, id(f_lg), C_EN, TextAlign::CENTER_RIGHT, days.empty() ? "--" : num(days.back(), 2) + " kWh", CARD);
+
+        // 24 h power
+        rrect(6, 98, W - 12, 66, 8, CARD);
+        auto pv = series(id(h_power), p);
+        txt(16, 109, id(f_xs), DIM, TextAlign::CENTER_LEFT, "24 h", CARD);
+        if (pv.size() >= 2) {
+          float mx = *std::max_element(pv.begin(), pv.end());
+          txt(W - 16, 109, id(f_xs), DIM, TextAlign::CENTER_RIGHT, "${txt_max} " + num(mx, 0) + " W", CARD);
+          chart(pv, 14, 118, W - 28, 40, 0, std::max(mx * 1.1f, 10.0f), C_EN, CARD, true);
+        } else {
+          txt(W / 2, 135, id(f_xs), GRID, TextAlign::CENTER, "${txt_loading}", CARD);
+        }
+
+        // kWh per day, last 7 days
+        rrect(6, 168, W - 12, 66, 8, CARD);
+        if (!days.empty()) {
+          const int n = days.size(), BW = 30, GAP = (W - 28 - n * BW) / std::max(n - 1, 1);
+          float mx = std::max(*std::max_element(days.begin(), days.end()), 0.1f);
+          for (int i = 0; i < n; i++) {
+            int bx = 14 + i * (BW + GAP), bh = (int) lroundf(days[i] / mx * 30), by = 210 - bh;
+            bool today = i == n - 1;
+            Color bc = today ? C_EN : mix(CARD, C_EN, 0.45f);
+            if (bh > 0) rrect(bx, by, BW, bh, std::min(3, bh / 2), bc);
+            txt(bx + BW / 2, by - 8, id(f_xs), today ? FG : DIM, TextAlign::CENTER, num(days[i], 1), CARD);
+            if (now.is_valid())
+              txt(bx + BW / 2, 222, id(f_xs), today ? FG : DIM, TextAlign::CENTER,
+                  DAYS[(now.day_of_week - 1 - (n - 1 - i) + 14) % 7], CARD);
+          }
+        } else {
+          txt(W / 2, 200, id(f_xs), GRID, TextAlign::CENTER, "${txt_loading}", CARD);
+        }
+      }

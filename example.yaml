@@ -1,0 +1,39 @@
+# Example device config: copy it, set your entities and names, and add your secrets.yaml
+# (wifi_ssid, wifi_password, api_encryption_key). Every substitution in
+# panel/dashboard.yaml can be overridden here.
+
+packages:
+  panel: !include panel/dashboard.yaml
+
+substitutions:
+  name: ha-panel
+  friendly_name: HA Panel
+
+  room1_temp: sensor.living_room_temperature
+  room1_hum: sensor.living_room_humidity
+  room2_temp: sensor.bedroom_temperature
+  room2_hum: sensor.bedroom_humidity
+  room3_temp: sensor.outdoor_temperature
+  room3_hum: sensor.outdoor_humidity
+  pm25: sensor.living_room_pm25
+  voc: sensor.living_room_voc_index
+  power: sensor.plug_power
+  energy: sensor.plug_energy
+
+  room1_name: Living
+  room2_name: Bedroom
+  room3_name: Outside
+  power_name: Power
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${friendly_name} Fallback
