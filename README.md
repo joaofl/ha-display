@@ -2,7 +2,7 @@
 
 A small Home Assistant dashboard for the **LilyGO TTGO TM** (ESP32 with a 2.4" 320×240
 screen), built with ESPHome. It is read-only: three rooms' climate, air quality and the power
-use of one metered plug, with 24 h history pulled from Home Assistant's recorder.
+use of one metered plug, with history pulled from Home Assistant's recorder.
 
 | Rooms | Temperature | Energy |
 |---|---|---|
@@ -14,7 +14,7 @@ pixel what the panel shows.)
 | Page | Shows |
 |---|---|
 | Rooms | Three cards: temperature, humidity, a 24 h sparkline with its range; PM2.5 and VOC index; power now |
-| Temperature | 24 h chart of the three rooms, with legend and clock times |
+| Temperature | 7-day chart of the three rooms, with legend, midnights and day names |
 | Energy | Power now, kWh today, 24 h power, kWh for each of the last 7 days |
 
 The pages rotate by themselves: the first for 20 s, the others for 10 s (`dwell_first`,
@@ -29,7 +29,8 @@ at the far right is green while Home Assistant is connected.
 Live values are ordinary `homeassistant` sensors. The history is not kept on the device:
 when HA connects, and every 10 min after, the panel calls `recorder.get_statistics`
 (5-minute means for the last 24 h, thinned to one point per 15 min by a response template on
-HA's side; daily `change` for the energy sensor). So:
+HA's side; hourly means of the room temperatures for the last 7 days; daily `change` for the
+energy sensor). So:
 
 - The entities need a `state_class` (`measurement`, or `total_increasing` for energy), or the
   recorder keeps no statistics for them.
@@ -64,6 +65,7 @@ can be overridden from your config:
 | `day_names`, `month_names`, `decimal_separator`, `txt_*` | Language. E.g. Portuguese: `day_names: '"dom", "seg", "ter", "qua", "qui", "sex", "sáb"'`, `decimal_separator: ","`, `txt_now: agora` |
 | `room1_color` … `energy_color` | Accent colours |
 | `dwell_first`, `dwell_other` | Rotation times, ms |
+| `upside_down` | `true` for a board mounted upside down: turns the picture 180° and swaps the buttons, so the upper one still steps back |
 | `btn_up_name`, `btn_down_name` | The buttons' entity names in HA |
 
 To use the panel from ESPHome's dashboard (e.g. the ESPHome Device Builder app in HA), copy
@@ -125,6 +127,6 @@ HA_TOKEN=... .venv/bin/python tools/screenshots.py my-panel.local.yaml --ha http
 
 Takes the display code, fonts and colours from the config unchanged and builds them for the
 PC (ESPHome `host` platform, headless `sdl` display, `snapshot.take`), with template sensors
-holding demo values, or HA's current values and the same 24 h statistics the panel fetches
+holding demo values, or HA's current values and the same statistics the panel fetches
 (`--ha` with a long-lived access token, or `--ssh host` on HA OS with the SSH app). Needs the
 SDL2 development files (`libsdl2-dev`, or `sdl2-compat-devel` on Fedora) and ImageMagick.

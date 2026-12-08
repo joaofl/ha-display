@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PAGES = ["rooms", "temperature", "energy"]
 LIVE = ["room1_temp", "room1_hum", "room2_temp", "room2_hum", "room3_temp", "room3_hum", "pm25", "voc", "power"]
 HISTORY = {"h_room1": "room1_temp", "h_room2": "room2_temp", "h_room3": "room3_temp", "h_power": "power"}
+WEEK = {"w_room1": "room1_temp", "w_room2": "room2_temp", "w_room3": "room3_temp"}
 
 # Asks HA for the current states and the statistics the panel uses; prints JSON. Runs here
 # (--ha) or, through ssh, on the HA host with the Supervisor's token (--ssh).
@@ -51,6 +52,9 @@ now = dt.datetime.now(dt.timezone.utc).astimezone()
 hist = call('services/recorder/get_statistics?return_response', {
     'statistic_ids': ids['history'], 'start_time': (now - dt.timedelta(hours=24)).isoformat(),
     'period': '5minute', 'types': ['mean']})['service_response']['statistics']
+week = call('services/recorder/get_statistics?return_response', {
+    'statistic_ids': ids['week'], 'start_time': (now - dt.timedelta(days=7)).isoformat(),
+    'period': 'hour', 'types': ['mean']})['service_response']['statistics']
 midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=6)
 days = call('services/recorder/get_statistics?return_response', {
     'statistic_ids': [ids['energy']], 'start_time': midnight.isoformat(),
@@ -59,6 +63,8 @@ print(json.dumps({
     'states': states,
     'history': {e: [round(p['mean'], 1) for p in hist.get(e, []) if p.get('mean') is not None][::3]
                 for e in ids['history']},
+    'week': {e: [round(p['mean'], 1) for p in week.get(e, []) if p.get('mean') is not None]
+             for e in ids['week']},
     'days': [round(p['change'], 2) for p in days.get(ids['energy'], []) if p.get('change') is not None],
 }))
 """
@@ -86,6 +92,7 @@ def fetch_ha(subs: dict, ha: str | None, ssh: str | None) -> dict:
     ids = {
         "live": [subs[k] for k in LIVE],
         "history": [subs[k] for k in HISTORY.values()],
+        "week": [subs[k] for k in WEEK.values()],
         "energy": subs["energy"],
     }
     if ssh:
@@ -100,19 +107,22 @@ def fetch_ha(subs: dict, ha: str | None, ssh: str | None) -> dict:
     return {
         "live": {k: data["states"][subs[k]] for k in LIVE},
         "history": {g: data["history"][subs[k]] for g, k in HISTORY.items()},
+        "week": {g: data["week"][subs[k]] for g, k in WEEK.items()},
         "days": data["days"],
     }
 
 
 def demo_data() -> dict:
-    """A plausible winter day: three rooms, a TV that was on in the evening."""
+    """A plausible winter week: three rooms, a TV that was on in the evenings."""
     rnd = random.Random(7)
     hour = dt.datetime.now().hour + dt.datetime.now().minute / 60
     hours = [hour - 24 + i / 4 for i in range(96)]   # one point per 15 min, oldest first
+    week_hours = [hour - 168 + i for i in range(168)]   # one per hour
 
-    def temp(base, swing, peak, noise):
-        return [round(base + swing * math.cos((h - peak) / 24 * 2 * math.pi) + rnd.uniform(-noise, noise), 1)
-                for h in hours]
+    def temp(base, swing, peak, noise, at=hours):
+        # a slow drift over the days on top of the daily swing
+        return [round(base + 0.6 * math.sin(h / 60) + swing * math.cos((h - peak) / 24 * 2 * math.pi)
+                      + rnd.uniform(-noise, noise), 1) for h in at]
 
     def watts(h):
         h %= 24
@@ -124,12 +134,17 @@ def demo_data() -> dict:
         "h_room3": temp(8.0, 4.0, 15, 0.3),
         "h_power": [round(watts(h)) for h in hours],
     }
+    week = {
+        "w_room1": temp(21.0, 1.2, 19, 0.1, week_hours),
+        "w_room2": temp(19.5, 0.8, 22, 0.1, week_hours),
+        "w_room3": temp(8.0, 4.0, 15, 0.3, week_hours),
+    }
     live = {
         "room1_temp": hist["h_room1"][-1], "room1_hum": 48, "room2_temp": hist["h_room2"][-1], "room2_hum": 55,
         "room3_temp": hist["h_room3"][-1], "room3_hum": 81, "pm25": 6, "voc": 92, "power": hist["h_power"][-1],
     }
     today = sum(w for h, w in zip(hours, hist["h_power"]) if h >= 0) / 4 / 1000   # since midnight
-    return {"live": live, "history": hist, "days": [0.62, 0.48, 0.71, 0.55, 0.83, 0.67, round(today, 2)]}
+    return {"live": live, "history": hist, "week": week, "days": [0.62, 0.48, 0.71, 0.55, 0.83, 0.67, round(today, 2)]}
 
 
 def cpp_vector(values: list) -> str:
@@ -137,7 +152,7 @@ def cpp_vector(values: list) -> str:
 
 
 def build_config(panel: dict, subs: dict, data: dict) -> dict:
-    values = {**data["history"], "e_days": data["days"]}
+    values = {**data["history"], **data["week"], "e_days": data["days"]}
     globals_ = []
     for g in panel["globals"]:
         g = dict(g)

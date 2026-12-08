@@ -4,7 +4,7 @@
 # adds Wi-Fi, the API key and OTA, and overrides the substitutions below.
 #
 # Pages: 0 rooms (three cards with 24 h sparklines, an air-quality + power strip),
-# 1 temperature (24 h chart of the three rooms), 2 energy (power now, kWh today, 24 h power,
+# 1 temperature (7-day chart of the three rooms), 2 energy (power now, kWh today, 24 h power,
 # kWh for the last 7 days). The pages rotate by themselves; a short press steps back (upper
 # button) or forward (lower); holding either for 1.5 s pins the current page.
 #
@@ -56,6 +56,10 @@ substitutions:
   room2_color: B388FF
   room3_color: 4FC3F7
   energy_color: FFCA28
+
+  # ---- Mounting: true turns the picture 180° and swaps the buttons' roles, so the one on
+  # top still steps back
+  upside_down: false
 
   # ---- How long each page stays before the rotation moves on (ms)
   dwell_first: "20000"
@@ -110,6 +114,13 @@ globals:
   - id: h_room3
     type: std::vector<float>
   - id: h_power
+    type: std::vector<float>
+  # 7-day history of the room temperatures, hourly means (oldest first)
+  - id: w_room1
+    type: std::vector<float>
+  - id: w_room2
+    type: std::vector<float>
+  - id: w_room3
     type: std::vector<float>
   # kWh per day for the last 7 days, today last (partial)
   - id: e_days
@@ -186,6 +197,46 @@ script:
             - logger.log:
                 level: WARN
                 format: "History request failed: %s"
+                args: [error.c_str()]
+      - homeassistant.action:
+          action: recorder.get_statistics
+          data:
+            period: hour
+          data_template:
+            statistic_ids: "{{ ['${room1_temp}', '${room2_temp}', '${room3_temp}'] }}"
+            start_time: "{{ (now() - timedelta(days=7)).isoformat() }}"
+            types: "{{ ['mean'] }}"
+          capture_response: true
+          response_template: |-
+            {%- set s = response.statistics -%}
+            {%- set ns = namespace(o={}) -%}
+            {%- for k, e in [('r1', '${room1_temp}'), ('r2', '${room2_temp}'), ('r3', '${room3_temp}')] -%}
+            {%- set v = s.get(e, []) | map(attribute='mean') | reject('none') | map('round', 1) | list -%}
+            {%- set ns.o = dict(ns.o, **{k: v}) -%}
+            {%- endfor -%}
+            {{ ns.o | to_json }}
+          on_success:
+            - lambda: |-
+                JsonVariantConst r = response["response"];
+                JsonDocument doc;
+                if (r.is<const char *>()) {
+                  deserializeJson(doc, r.as<const char *>());
+                  r = doc.as<JsonVariantConst>();
+                }
+                auto load = [&](const char *key, std::vector<float> &out) {
+                  out.clear();
+                  for (JsonVariantConst v : r[key].as<JsonArrayConst>()) out.push_back(v.as<float>());
+                };
+                load("r1", id(w_room1));
+                load("r2", id(w_room2));
+                load("r3", id(w_room3));
+                ESP_LOGI("panel", "Week: %u/%u/%u points", (unsigned) id(w_room1).size(),
+                         (unsigned) id(w_room2).size(), (unsigned) id(w_room3).size());
+            - component.update: screen
+          on_error:
+            - logger.log:
+                level: WARN
+                format: "Week request failed: %s"
                 args: [error.c_str()]
       - homeassistant.action:
           action: recorder.get_statistics
@@ -290,7 +341,7 @@ binary_sensor:
           then:
             - script.execute:
                 id: step_page
-                delta: -1
+                delta: ${ 1 if upside_down else -1 }
 
   - platform: gpio
     id: btn_down
@@ -312,7 +363,7 @@ binary_sensor:
           then:
             - script.execute:
                 id: step_page
-                delta: 1
+                delta: ${ -1 if upside_down else 1 }
 
 color:
   - id: c_room1
@@ -408,8 +459,8 @@ display:
       height: 240
     transform:
       swap_xy: true
-      mirror_x: true
-      mirror_y: false
+      mirror_x: ${ not upside_down }
+      mirror_y: ${ upside_down }
     # No PSRAM: draw in quarter-screen stripes instead of one 150 KB frame buffer
     buffer_size: 25%
     # 1 s so the page indicator fills smoothly (a full redraw takes ~0.2 s)
@@ -543,11 +594,11 @@ display:
       it.filled_circle(W - 12, 14, 4, ha ? OK : BAD);
       if (!ha) txt(W - 20, 14, id(f_xs), BAD, TextAlign::CENTER_RIGHT, "${txt_offline}", BG);
 
-      struct Room { const char *name; const char *icon; sensor::Sensor *t, *h; const std::vector<float> *hist; Color c; };
+      struct Room { const char *name; const char *icon; sensor::Sensor *t, *h; const std::vector<float> *hist, *week; Color c; };
       const Room rooms[] = {
-        {"${room1_name}", "${room1_icon}", id(room1_temp), id(room1_hum), &id(h_room1), C_R1},
-        {"${room2_name}", "${room2_icon}", id(room2_temp), id(room2_hum), &id(h_room2), C_R2},
-        {"${room3_name}", "${room3_icon}", id(room3_temp), id(room3_hum), &id(h_room3), C_R3},
+        {"${room1_name}", "${room1_icon}", id(room1_temp), id(room1_hum), &id(h_room1), &id(w_room1), C_R1},
+        {"${room2_name}", "${room2_icon}", id(room2_temp), id(room2_hum), &id(h_room2), &id(w_room2), C_R2},
+        {"${room3_name}", "${room3_icon}", id(room3_temp), id(room3_hum), &id(h_room3), &id(w_room3), C_R3},
       };
 
       if (id(page) == 0) {
@@ -595,7 +646,7 @@ display:
         txt(250, SY + 34, id(f_md), FG, TextAlign::CENTER_LEFT, std::isnan(p) ? "--" : num(p, 0) + " W", CARD);
 
       } else if (id(page) == 1) {
-        // ---------- page 1: 24 h temperature chart ----------
+        // ---------- page 1: 7-day temperature chart ----------
         // Legend with current values, spread over the width whatever the names' lengths
         {
           std::string label[3];
@@ -620,8 +671,14 @@ display:
         const int PX = 38, PY = 64, PW = W - PX - 16, PH = 140;
         std::vector<float> all;
         std::vector<float> v[3];
+        // One slot per hour, now at the right edge; a series with less history (a new sensor)
+        // is drawn from where its data starts, not stretched over the week
+        const int HOURS = 7 * 24;
+        auto hx = [&](float hours_ago) { return PX + (PW - 1) - (int) lroundf(hours_ago * (PW - 1) / HOURS); };
         for (int i = 0; i < 3; i++) {
-          v[i] = smooth(series(*rooms[i].hist, rooms[i].t->state), 2);
+          v[i] = series(*rooms[i].week, rooms[i].t->state);
+          if ((int) v[i].size() > HOURS + 1) v[i].erase(v[i].begin(), v[i].end() - (HOURS + 1));
+          v[i] = smooth(v[i], 1);
           all.insert(all.end(), v[i].begin(), v[i].end());
         }
         if (all.size() < 4) {
@@ -640,19 +697,23 @@ display:
             it.horizontal_line(PX, gy, PW, GRID);
             txt(PX - 5, gy, id(f_xs), DIM, TextAlign::CENTER_RIGHT, num(lo + step * k, 0) + "°", CARD);
           }
-          // Hour labels: every 6 h, as clock times
-          for (int k = 0; k <= 4; k++) {
-            int gx = PX + k * (PW - 1) / 4;
-            it.vertical_line(gx, PY, PH, k == 4 ? GRID : mix(CARD, GRID, 0.5f));
-            if (now.is_valid()) {
-              char hb[16];
-              if (k == 4) snprintf(hb, sizeof hb, "%s", "${txt_now}");
-              else snprintf(hb, sizeof hb, "%02dh", (now.hour + 24 - (4 - k) * 6) % 24);
-              txt(gx, PY + PH + 12, id(f_xs), DIM, k == 0 ? TextAlign::CENTER_LEFT : k == 4 ? TextAlign::CENTER_RIGHT : TextAlign::CENTER, hb, CARD);
+          it.vertical_line(PX + PW - 1, PY, PH, GRID);
+          // Midnights as lines, each day's name under the middle of its span (today brighter)
+          if (now.is_valid()) {
+            const float h_now = now.hour + now.minute / 60.0f;
+            for (int d = 0; d <= 7; d++) {
+              const float midnight = h_now + 24 * d;   // start of day d (0 = today), in hours ago
+              if (midnight <= HOURS) it.vertical_line(hx(midnight), PY, PH, mix(CARD, GRID, 0.5f));
+              const float newest = d == 0 ? 0 : midnight - 24, oldest = std::min<float>(midnight, HOURS);
+              if (oldest - newest < 12) continue;   // too narrow for a label
+              txt(hx((newest + oldest) / 2), PY + PH + 12, id(f_xs), d == 0 ? FG : DIM, TextAlign::CENTER,
+                  DAYS[(now.day_of_week - 1 - d + 14) % 7], CARD);
             }
           }
-          for (int i = 2; i >= 0; i--)
-            chart(v[i], PX, PY, PW, PH, lo, hi, rooms[i].c, CARD, false);
+          for (int i = 2; i >= 0; i--) {
+            const int x0 = hx((float) v[i].size() - 1);
+            chart(v[i], x0, PY, PX + PW - x0, PH, lo, hi, rooms[i].c, CARD, false);
+          }
         }
 
       } else {
